@@ -1,0 +1,17 @@
+{
+  "greeting_or_meta": {
+    "direct": 0.9,
+    "rag_standard": 0.1,
+    "rag_deep_kg": 0.0
+  },
+  "relational_or_profile": {
+    "direct": 0.0,
+    "rag_standard": 0.5,
+    "rag_deep_kg": 0.855
+  },
+  "general_query": {
+    "direct": 0.1,
+    "rag_standard": 0.85,
+    "rag_deep_kg": 0.5
+  }
+}

@@ -1,0 +1,10 @@
+[
+  {
+    "role": "human",
+    "content": "Como me chamo?"
+  },
+  {
+    "role": "ai",
+    "content": "Não sei como se chama nem onde vive, pois ainda não foram registados factos sobre o utilizador atual."
+  }
+]

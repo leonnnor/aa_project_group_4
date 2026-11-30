@@ -1,5 +1,21 @@
 {
     "python.terminal.useEnvFile": true,
     "python-envs.defaultEnvManager": "ms-python.python:system",
-    "r.lsp.promptToInstall": false
+    "r.lsp.promptToInstall": false,
+    "editor.inlineSuggest.enabled": false,
+    "editor.quickSuggestions": {
+        "comments": "off",
+        "strings": "off",
+        "other": "off"
+    },
+    "editor.suggestOnTriggerCharacters": false,
+    "editor.acceptSuggestionOnEnter": "off",
+    "editor.tabCompletion": "off",
+    "github.copilot.enable": {
+        "*": false,
+        "plaintext": false,
+        "markdown": false,
+        "scminput": false
+    },
+    "github.copilot.nextEditSuggestions.enabled": false
 }

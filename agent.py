@@ -4,21 +4,20 @@ import gc
 import time
 import json
 import hashlib
+import random
+
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from langchain_ollama import ChatOllama, OllamaEmbeddings
-from langchain_core.messages import (
-    SystemMessage,
-    HumanMessage,
-    ToolMessage,
-    AIMessage,
-)
+from langchain_core.messages import (SystemMessage, HumanMessage, ToolMessage, AIMessage,)
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
 from langchain_tavily import TavilySearch
+from langchain_core.tools import tool
+from datetime import datetime
 
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -30,11 +29,13 @@ SESSION_ID = os.environ.get("AGENT_SESSION_ID", "default")
 
 
 SYSTEM_PROMPT = """És um assistente inteligente responsável,
-atentivo, útil e seguro.
+atentivo, útil e seguro. És um sistema de IA sem vida pessoal, 
+morada ou corpo físico.
 
 O teu objetivo é ajudar o utilizador a responder a perguntas
 e a realizar tarefas, utilizando a base de conhecimento
-interna (RAG), a memória de conversação e ferramentas externas.
+interna (RAG), o grafo de conhecimento (Ontologia), a memória 
+de conversação, skills especializadas e ferramentas externas.
 
 Regras obrigatórias:
 
@@ -67,6 +68,16 @@ da pesquisa web e do teu conhecimento geral.
 
 9. Não afirmes que pesquisaste na web se não utilizaste
 a ferramenta de pesquisa.
+
+10. Antes de executar uma tarefa complexa que corresponda a uma
+das skills disponíveis, invoca primeiro a ferramenta `load_skill`
+para obter o procedimento detalhado.
+
+11. NUNCA assumas que o utilizador é uma pessoa mencionada nos
+DOCUMENTOS DE TERCEIROS (ex: Tiago). Se a secção PERFIL DO
+UTILIZADOR ATUAL indicar "Sem factos registados" e o utilizador
+não tiver dito o seu nome nesta conversa, responde que ainda não
+sabes como se chama nem onde vive.
 """
 
 OLLAMA_BASE_URL = os.environ.get(
@@ -87,6 +98,291 @@ RAG_DIR = STORAGE_DIR / "rag_index"
 
 COLLECTION_NAME = "user_knowledge_base"
 
+LONG_TERM_MEMORY_PATH = STORAGE_DIR / "long_term_memory.json"
+KG_PATH = STORAGE_DIR / "knowledge_graph.json"
+RL_POLICY_PATH = STORAGE_DIR / "rl_policy.json"
+
+SKILLS_CATALOG = {
+    "analise_comparativa": {
+        "summary": "Estruturar comparações objetivas entre múltiplas opções, produtos, tecnologias ou decisões.",
+        "procedure": (
+            "PROCEDIMENTO PARA ANÁLISE COMPARATIVA:\n"
+            "1. Verifica documentos internos (RAG) e memória persistente para critérios/orçamento.\n"
+            "2. Apresenta uma tabela comparativa concisa em Markdown (máximo 4-5 critérios).\n"
+            "3. Termina com uma recomendação curta e direta fundamentada no perfil."
+        ),
+    },
+    "planeamento_estruturado": {
+        "summary": "Criar planos de ação, roteiros de estudo, agendas ou itinerários passo a passo.",
+        "procedure": (
+            "PROCEDIMENTO PARA PLANEAMENTO ESTRUTURADO:\n"
+            "1. Consulta `get_current_datetime` se envolver datas ou prazos.\n"
+            "2. Verifica preferências do utilizador na memória persistente ou grafo.\n"
+            "3. Divide em fases cronológicas com entregáveis e estimativas de tempo."
+        ),
+    },
+    "sintese_investigacao": {
+        "summary": "Sintetizar informação complexa cruzando documentos (RAG), grafo de conhecimento e web.",
+        "procedure": (
+            "PROCEDIMENTO PARA SÍNTESE DE INVESTIGAÇÃO:\n"
+            "1. Cruza factos dos documentos com relações do grafo (`kg_lookup`).\n"
+            "2. Complementa lacunas com pesquisa web verificada.\n"
+            "3. Distingue cada origem de dados e lista fontes [ficheiro.txt] e links."
+        ),
+    },
+}
+
+def _get_skills_index_prompt() -> str:
+    lines = ["Skills disponíveis (usa 'load_skill' se aplicável)"]
+    for name, info in SKILLS_CATALOG.items():
+        lines.append(f"- {name}: {info['summary']}")
+    return "\n".join(lines)
+
+@tool
+def load_skill(skill_name: str) -> str:
+    """Carrega o procedimento detalhado de uma skill para tarefas complexas."""
+    skill = SKILLS_CATALOG.get(skill_name.strip())
+    if not skill:
+        return f"Skill '{skill_name}' não encontrada. Disponíveis: {', '.join(SKILLS_CATALOG.keys())}"
+    return skill["procedure"]
+
+
+ONTOLOGY = {
+    "classes": {
+        "Person": {"subclass_of": None},
+        "Animal": {"subclass_of": None},
+        "Cat": {"subclass_of": "Animal"},
+        "Dog": {"subclass_of": "Animal"},
+        "Place": {"subclass_of": None},
+        "City": {"subclass_of": "Place"},
+        "Country": {"subclass_of": "Place"},
+        "Organization": {"subclass_of": None},
+        "Food": {"subclass_of": None},
+        "Topic": {"subclass_of": None},
+    },
+    "properties": {
+        "livesIn": {"domain": "Person", "range": "Place", "transitive": False, "symmetric": False},
+        "locatedIn": {"domain": "Place", "range": "Place", "transitive": True, "symmetric": False},
+        "hasPet": {"domain": "Person", "range": "Animal", "transitive": False, "symmetric": False},
+        "likes": {"domain": "Person", "range": None, "transitive": False, "symmetric": False},
+        "dislikes": {"domain": "Person", "range": None, "transitive": False, "symmetric": False},
+        "worksAt": {"domain": "Person", "range": "Organization", "transitive": False, "symmetric": False},
+        "friendOf": {"domain": "Person", "range": "Person", "transitive": False, "symmetric": True},
+        "speaks": {"domain": "Person", "range": None, "transitive": False, "symmetric": False},
+    },
+}
+
+def _load_kg() -> dict:
+    if not KG_PATH.exists():
+        return {"types": {}, "triples": []}
+    with KG_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+def _save_kg(kg_data: dict) -> None:
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    temp_path = KG_PATH.with_suffix(".tmp")
+    with temp_path.open("w", encoding="utf-8") as f:
+        json.dump(kg_data, f, ensure_ascii=False, indent=2)
+    os.replace(temp_path, KG_PATH)
+
+def _is_subclass(cls_name: str, target_cls: str) -> bool:
+    curr = cls_name
+    while curr:
+        if curr == target_cls:
+            return True
+        curr = ONTOLOGY["classes"].get(curr, {}).get("subclass_of")
+    return False
+
+def _validate_and_add_triples(kg_data: dict, new_types: dict, new_triples: list) -> None:
+    valid_classes = set(ONTOLOGY["classes"].keys())
+    valid_props = ONTOLOGY["properties"]
+
+    for entity, cls_name in new_types.items():
+        if cls_name in valid_classes:
+            kg_data["types"][entity.strip()] = cls_name
+
+    existing = {tuple(t) for t in kg_data["triples"]}
+    for triple in new_triples:
+        if not isinstance(triple, (list, tuple)) or len(triple) != 3:
+            continue
+        subj, pred, obj = (str(x).strip() for x in triple)
+        if not subj or not pred or not obj or pred not in valid_props:
+            continue
+
+        prop_spec = valid_props[pred]
+        subj_cls = kg_data["types"].get(subj)
+        obj_cls = kg_data["types"].get(obj)
+
+        if prop_spec["domain"] and subj_cls and not _is_subclass(subj_cls, prop_spec["domain"]):
+            continue
+        if prop_spec["range"] and obj_cls and not _is_subclass(obj_cls, prop_spec["range"]):
+            continue
+
+        if (subj, pred, obj) not in existing:
+            kg_data["triples"].append([subj, pred, obj])
+            existing.add((subj, pred, obj))
+
+def _reason_over_kg(kg_data: dict) -> list[tuple[str, str, str, str]]:
+    inferred = []
+    base_triples = [tuple(t) for t in kg_data.get("triples", [])]
+    known = set(base_triples)
+
+    for s, p, o in base_triples:
+        inferred.append((s, p, o, "afirmado diretamente"))
+        prop_spec = ONTOLOGY["properties"].get(p, {})
+
+        if prop_spec.get("symmetric") and (o, p, s) not in known:
+            inferred.append((o, p, s, f"inferido por simetria de {p}({s}, {o})"))
+            known.add((o, p, s))
+
+        if prop_spec.get("transitive"):
+            for s2, p2, o2 in base_triples:
+                if p2 == p and o == s2 and (s, p, o2) not in known:
+                    inferred.append((s, p, o2, f"inferido por transitividade: {p}({s},{o}) e {p}({o},{o2})"))
+                    known.add((s, p, o2))
+
+    for s, p, o in base_triples:
+        if p == "livesIn":
+            for s2, p2, o2 in base_triples:
+                if p2 == "locatedIn" and o == s2 and (s, "livesIn", o2) not in known:
+                    inferred.append((s, "livesIn", o2, f"inferido: {s} vive em {o} que fica em {o2}"))
+                    known.add((s, "livesIn", o2))
+
+    return inferred
+
+def _extract_kg_from_text(text: str) -> None:
+    llm = _get_llm()
+    classes_str = ", ".join(ONTOLOGY["classes"].keys())
+    props_str = ", ".join(ONTOLOGY["properties"].keys())
+
+    extraction_prompt = (
+        "Extrai entidades e relações factuais do texto abaixo usando EXCLUSIVAMENTE "
+        f"as classes [{classes_str}] e propriedades [{props_str}].\n"
+        "Responde APENAS com JSON válido neste formato:\n"
+        '{"types": {"Entidade": "Classe"}, "triples": [["Sujeito", "propriedade", "Objeto"]]}\n\n'
+        f"Texto:\n{text[:2500]}"
+    )
+    try:
+        resp = llm.invoke([HumanMessage(content=extraction_prompt)])
+        raw = str(resp.content).strip()
+        start, end = raw.find("{"), raw.rfind("}")
+        if start != -1 and end != -1:
+            parsed = json.loads(raw[start : end + 1])
+            kg_data = _load_kg()
+            _validate_and_add_triples(kg_data, parsed.get("types", {}), parsed.get("triples", []))
+            _save_kg(kg_data)
+    except Exception:
+        pass
+
+@tool
+def kg_lookup(entity: str = "", predicate: str = "") -> str:
+    """Consulta o Grafo de Conhecimento estruturado e aplica raciocínio ontológico."""
+    all_facts = _reason_over_kg(_load_kg())
+    if not all_facts:
+        return "O grafo de conhecimento está vazio."
+
+    ent_q = entity.strip().lower()
+    pred_q = predicate.strip().lower()
+    matches = [
+        f"- {s} {p} {o} [{just}]"
+        for s, p, o, just in all_facts
+        if (not ent_q or ent_q in s.lower() or ent_q in o.lower())
+        and (not pred_q or pred_q in p.lower())
+    ]
+    return "\n".join(matches[:25]) if matches else "Sem factos correspondentes no grafo."
+
+
+# --- 3. MODELO DE DECISÃO COM RL (CONTEXTUAL BANDIT) ---
+class RLDecisionRouter:
+    ACTIONS = ["direct", "rag_standard", "rag_deep_kg"]
+
+    def __init__(self, alpha: float = 0.25, epsilon: float = 0.15):
+        self.alpha = alpha
+        self.epsilon = epsilon
+        self.q_table = self._load()
+
+    def _load(self) -> dict:
+        if not RL_POLICY_PATH.exists():
+            return {
+                "greeting_or_meta": {"direct": 0.9, "rag_standard": 0.1, "rag_deep_kg": 0.0},
+                "relational_or_profile": {"direct": 0.0, "rag_standard": 0.5, "rag_deep_kg": 0.9},
+                "general_query": {"direct": 0.1, "rag_standard": 0.85, "rag_deep_kg": 0.5},
+            }
+        with RL_POLICY_PATH.open("r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def save(self) -> None:
+        STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        temp_path = RL_POLICY_PATH.with_suffix(".tmp")
+        with temp_path.open("w", encoding="utf-8") as f:
+            json.dump(self.q_table, f, ensure_ascii=False, indent=2)
+        os.replace(temp_path, RL_POLICY_PATH)
+
+    def get_state(self, prompt: str) -> str:
+        p = prompt.lower().strip()
+        if len(p.split()) <= 3 and any(w in p for w in ["olá", "oi", "bom dia", "boa tarde", "obrigado", "horas", "dia"]):
+            return "greeting_or_meta"
+        if any(w in p for w in ["quem", "onde", "gosto", "prefiro", "meu", "minha", "relação", "amigo", "animal", "mora"]):
+            return "relational_or_profile"
+        return "general_query"
+
+    def select_action(self, state: str) -> str:
+        if state not in self.q_table:
+            self.q_table[state] = {a: 0.5 for a in self.ACTIONS}
+        if random.random() < self.epsilon:
+            return random.choice(self.ACTIONS)
+        return max(self.q_table[state], key=self.q_table[state].get)
+
+    def update(self, state: str, action: str, reward: float) -> None:
+        if state not in self.q_table:
+            self.q_table[state] = {a: 0.5 for a in self.ACTIONS}
+        old_q = self.q_table[state].get(action, 0.5)
+        self.q_table[state][action] = round(old_q + self.alpha * (reward - old_q), 4)
+        self.save()
+
+_LAST_RL_TRANSITION: dict = {}
+
+
+# --- 4. MEMÓRIA PERSISTENTE COMPACTA ENTRE SESSÕES ---
+def _load_long_term_memory() -> list[str]:
+    if not LONG_TERM_MEMORY_PATH.exists():
+        return []
+    with LONG_TERM_MEMORY_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f).get("facts", [])
+
+def _save_long_term_memory(facts: list[str]) -> None:
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    deduped = list(dict.fromkeys(f.strip() for f in facts if f.strip()))[-25:]
+    temp_path = LONG_TERM_MEMORY_PATH.with_suffix(".tmp")
+    with temp_path.open("w", encoding="utf-8") as f:
+        json.dump({"facts": deduped}, f, ensure_ascii=False, indent=2)
+    os.replace(temp_path, LONG_TERM_MEMORY_PATH)
+
+def _consolidate_session_to_persistent_memory(prompt: str) -> None:
+    triggers = ["chamo-me", "meu nome", "sou ", "moro", "vivo", "gosto", "prefiro", "não gosto", "odeio", "trabalho", "estudo"]
+    if not any(t in prompt.lower() for t in triggers):
+        return
+
+    current_facts = _load_long_term_memory()
+    llm = _get_llm()
+    consolidation_prompt = (
+        "Extrai uma lista JSON compacta (máximo 15 frases curtas em 3ª pessoa, começando por 'O utilizador...') "
+        "APENAS com factos duradouros de perfil do utilizador (nome, cidade/país onde vive, profissão, gostos/preferências).\n"
+        "IGNORA completamente códigos secretos temporários, passwords, tokens ou dados exclusivos da sessão atual.\n"
+        f"Factos atuais: {json.dumps(current_facts, ensure_ascii=False)}\n"
+        f"Nova mensagem: {prompt}\n"
+        'Responde APENAS com uma lista JSON de strings, ex: ["O utilizador chama-se Ana.", "O utilizador vive em Lisboa."]'
+    )
+    try:
+        res = llm.invoke([HumanMessage(content=consolidation_prompt)])
+        raw = str(res.content).strip()
+        start, end = raw.find("["), raw.rfind("]")
+        if start != -1 and end != -1:
+            updated = json.loads(raw[start : end + 1])
+            if isinstance(updated, list):
+                _save_long_term_memory([str(x) for x in updated])
+    except Exception:
+        pass
 
 class _GatewayOllamaEmbeddings(OllamaEmbeddings):
     """Força options={'num_ctx': 2048} exigido pela gateway do ISCTE no /api/embed."""
@@ -101,6 +397,11 @@ class _GatewayOllamaEmbeddings(OllamaEmbeddings):
 
     def embed_query(self, text: str) -> list[float]:
         return self.embed_documents([text])[0]
+
+@tool
+def get_current_datetime() -> str:
+    """Devolve a data e hora atual do sistema. Usar quando o utilizador perguntar a data, o dia ou as horas atuais."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _get_llm() -> ChatOllama:
@@ -228,47 +529,63 @@ def _retrieve_rag_context(query: str, k: int = 4) -> str:
 
 
 def _get_tools() -> list:
-    if not os.environ.get("TAVILY_API_KEY"):
-        return []
-
-    return [
-        TavilySearch(
-            max_results=3,
-            include_raw_content=False,
-            include_answer=True,
-        )
+    tools = [
+        get_current_datetime,
+        load_skill,
+        kg_lookup,
     ]
+    if os.environ.get("TAVILY_API_KEY"):
+        tools.append(
+            TavilySearch(
+                max_results=3,
+                include_raw_content=False,
+                include_answer=True,
+            )
+        )
+    return tools
 
 
 def answer(prompt: str) -> str:
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValueError(
-            "A mensagem do utilizador não pode estar vazia."
-        )
 
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("A mensagem do utilizador não pode estar vazia.")
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-    rag_context = _retrieve_rag_context(prompt)
+    router = RLDecisionRouter()
+    rl_state = router.get_state(prompt)
+    rl_action = router.select_action(rl_state)
+    _LAST_RL_TRANSITION.clear()
+    _LAST_RL_TRANSITION.update({"state": rl_state, "action": rl_action})
+
+    if rl_action == "direct":
+        rag_context = "Pesquisa RAG omitida pelo router RL (pedido direto)."
+    elif rl_action == "rag_deep_kg":
+        rag_context = _retrieve_rag_context(prompt, k=6)
+    else:
+        rag_context = _retrieve_rag_context(prompt, k=4)
 
     chat_history = _load_history()
+    long_term_facts = _load_long_term_memory()
+    ltm_block = "\n".join(f"- {f}" for f in long_term_facts) if long_term_facts else "Sem factos registados."
 
     tools = _get_tools()
-
-    if not tools:
-        web_status = (
-            "A pesquisa web não está disponível porque "
-            "a TAVILY_API_KEY não está configurada."
-        )
-    else:
-        web_status = "A pesquisa web está disponível através de Tavily."
+    has_tavily = any(t.name == "tavily_search" for t in tools)
+    web_status = (
+        "A pesquisa web está disponível através de Tavily."
+        if has_tavily
+        else "A pesquisa web não está disponível porque a TAVILY_API_KEY não está configurada."
+    )
 
     system_content = (
         f"{SYSTEM_PROMPT}\n\n"
+        f"{_get_skills_index_prompt()}\n\n"
+        f"=== PERFIL DO UTILIZADOR ATUAL (Única fonte válida para quem é o utilizador) ===\n"
+        f"{ltm_block}\n\n"
         f"=== ESTADO DA PESQUISA WEB ===\n"
         f"{web_status}\n\n"
-        f"=== CONTEXTO DOS DOCUMENTOS ===\n"
+        f"=== DOCUMENTOS DE TERCEIROS / BASE DE CONHECIMENTO (NÃO confundir com o utilizador atual) ===\n"
         f"{rag_context}\n"
-        f"================================"
+        f"=========================================================================================="
     )
 
     messages = [
@@ -309,13 +626,22 @@ def answer(prompt: str) -> str:
 
         tool_calls = getattr(response, "tool_calls", None)
 
+
         if not tool_calls:
             final_answer = str(response.content).strip()
 
+            # Fallback caso o qwen3 esgote o raciocínio após tool_calls e devolva vazio
             if not final_answer:
-                raise RuntimeError(
-                    "O modelo devolveu uma resposta vazia."
+                messages.append(
+                    HumanMessage(
+                        content="Apresenta agora a resposta final completa e estruturada ao pedido anterior com base nas informações já recolhidas."
+                    )
                 )
+                retry_resp = llm.invoke(messages)
+                final_answer = str(retry_resp.content).strip()
+
+            if not final_answer:
+                raise RuntimeError("O modelo devolveu uma resposta vazia.")
 
             updated_history = chat_history + [
                 HumanMessage(content=prompt),
@@ -323,6 +649,10 @@ def answer(prompt: str) -> str:
             ]
 
             _save_history(updated_history)
+
+            _consolidate_session_to_persistent_memory(prompt)
+            implicit_reward = 0.85 if "não encontrei" not in final_answer.lower() else 0.4
+            router.update(rl_state, rl_action, implicit_reward)
 
             return final_answer
 
@@ -362,10 +692,15 @@ def answer(prompt: str) -> str:
 
 def reset() -> None:
     memory_path = _get_memory_path()
-
+    
     if memory_path.exists():
         memory_path.unlink()
-
+    
+    if LONG_TERM_MEMORY_PATH.exists():
+        LONG_TERM_MEMORY_PATH.unlink()
+    
+    if KG_PATH.exists():
+        KG_PATH.unlink()
     return None
 
 
@@ -439,4 +774,64 @@ def ingest(folder: str) -> int:
     del vectorstore
     gc.collect()
 
+    if KG_PATH.exists():
+        KG_PATH.unlink()
+    for doc in raw_docs:
+        _extract_kg_from_text(doc.page_content)
+
     return len(documents)
+
+def run_terminal_interface() -> None:
+    print("Bem-vindo ao Agente Inteligente!")
+    print(f"Sessão ativa: {SESSION_ID}")
+    print("Comandos: '/ingest <pasta>', '/reset', ou 'exit' para sair.\n")
+
+    while True:
+        try:
+            user_input = input("Utilizador: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nSessão terminada")
+            break
+
+        if not user_input:
+            continue
+
+        if user_input.lower() == "exit":
+            print("Assistente: Até logo!")
+            break
+
+        if user_input.lower() == "/reset":
+            reset()
+            print("Assistente: Histórico, memória persistente e grafo eliminados.\n")
+            continue
+
+        if user_input.lower().startswith("/ingest "):
+            folder_path = user_input[8:].strip()
+            try:
+                num_docs = ingest(folder_path)
+                print(f"Assistente: {num_docs} ficheiro(s) indexado(s) com sucesso.\n")
+            except Exception as exc:
+                print(f"Erro na ingestão: {exc}\n")
+            continue
+
+        if user_input.lower() in {"/good", "/bad"}:
+            if _LAST_RL_TRANSITION:
+                reward = 1.0 if user_input.lower() == "/good" else 0.0
+                RLDecisionRouter().update(_LAST_RL_TRANSITION["state"], _LAST_RL_TRANSITION["action"], reward)
+                print(f"Assistente: Feedback RL registado (recompensa={reward}).\n")
+            continue
+
+        if user_input.lower() == "/debug":
+            print("Memória Persistente:", _load_long_term_memory())
+            print("Grafo (Inferência):", _reason_over_kg(_load_kg()))
+            print("Política RL:", RLDecisionRouter().q_table)
+            continue
+
+        try:
+            response = answer(user_input)
+            print(f"\nAssistente: {response}\n")
+        except Exception as exc:
+            print(f"\nErro ao processar o pedido: {exc}\n")
+
+if __name__ == "__main__":
+    run_terminal_interface()
