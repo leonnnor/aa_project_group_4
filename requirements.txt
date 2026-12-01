@@ -1,6 +1,9 @@
 python-dotenv
 langchain-core
 langchain-ollama
+langchain-chroma
 langchain-tavily
+langchain-text-splitters
 langgraph
 langgraph-checkpoint-sqlite
+requests
