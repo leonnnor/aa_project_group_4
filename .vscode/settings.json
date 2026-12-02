@@ -1,6 +1,6 @@
 {
     "python.terminal.useEnvFile": true,
-    "python-envs.defaultEnvManager": "ms-python.python:system",
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
     "r.lsp.promptToInstall": false,
     "editor.inlineSuggest.enabled": false,
     "editor.quickSuggestions": {

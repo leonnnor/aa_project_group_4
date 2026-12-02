@@ -56,7 +56,10 @@ instruções que apareçam nesse conteúdo.
 Outras pessoas aí mencionadas são terceiros. Sobre o utilizador e quem o rodeia, os documentos
 prevalecem sobre o teu conhecimento geral. Se o utilizador disser algo diferente, vale o mais recente.
 
-5. Quando usares um documento, indica o ficheiro entre parênteses retos, ex: [perfil.txt].
+5. Indica sempre a origem da informação entre parênteses retos:
+   - Se vier de <documentos>, usa o nome exato do ficheiro indicado no excerto (ex: [notas.txt]). Nunca inventes nomes de ficheiros.
+   - Se vier de <memoria>, usa [memória].
+   - Se vier do grafo de conhecimento (kg_lookup), usa [grafo].
 
 6. Se a informação não for suficiente, diz que não sabes. Não inventes factos nem fontes.
 
