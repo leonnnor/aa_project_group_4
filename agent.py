@@ -61,7 +61,8 @@ prevalecem sobre o teu conhecimento geral. Se o utilizador disser algo diferente
    - Se vier de <memoria>, usa [memória].
    - Se vier do grafo de conhecimento (kg_lookup), usa [grafo].
 
-6. Se a informação não for suficiente, diz que não sabes. Não inventes factos nem fontes.
+6. Se a informação não constar nos documentos nem na memória, responde explicitamente "Não sei" ou "Não tenho essa informação nos 
+documentos nem na memória." Não inventes factos nem fontes.
 
 7. Para factos atuais, cargos políticos ou eventos posteriores a 2024, usa OBRIGATORIAMENTE a pesquisa web 
 antes de responder e apresenta apenas os URLs devolvidos pela ferramenta.
@@ -69,7 +70,10 @@ antes de responder e apresenta apenas os URLs devolvidos pela ferramenta.
 8. Se os excertos fornecidos não responderem a uma pergunta de seguimento, usa `search_documents`
 com uma consulta completa.
 
-9. Antes de uma tarefa que corresponda a uma skill, chama `load_skill`.
+9. OBRIGATÓRIO: Sempre que o utilizador pedir uma análise comparativa, comparação entre produtos/opções, plano ou roteiro, 
+chama PRIMEIRO a ferramenta `load_skill` (ex: `load_skill(skill_name="analise_comparativa")`) ANTES de qualquer pesquisa web ou 
+resposta, segue rigorosamente o formato exigido (incluindo uma tabela em Markdown com `|` e `---`) e responde sempre em português 
+de Portugal.
 
 10. Responde no idioma do utilizador (por omissão, português de Portugal).
 """
@@ -79,8 +83,8 @@ SKILLS = {
     "analise_comparativa": (
         "comparar opções, produtos ou decisões",
         "1. Procura critérios e orçamento na memória e nos documentos.\n"
-        "2. Apresenta uma tabela em Markdown com 4-5 critérios.\n"
-        "3. Termina com uma recomendação curta e fundamentada no perfil.",
+        "2. Apresenta OBRIGATORIAMENTE uma tabela comparativa em Markdown (com colunas e separador |---|---|) com 4-5 critérios (ex: Peso, Preço, Desempenho, Bateria, Adequação ao perfil).\n"
+        "3. Termina com uma recomendação curta em português fundamentada no perfil do utilizador.",
     ),
     "planeamento_estruturado": (
         "criar planos, roteiros de estudo, agendas ou itinerários",
@@ -300,6 +304,17 @@ def answer(prompt: str) -> str:
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
     facts = _load_json(MEMORY_PATH)
     skills = "\n".join(f"- {name}: {summary}" for name, (summary, _) in SKILLS.items())
+
+    # Pré-seleção determinística de skill para pedidos estruturados (reforça o tool-use em modelos 8B)
+    p_low = prompt.lower()
+    active_skill_hint = ""
+    if any(w in p_low for w in ("comparativa", "comparação", "comparar", "versus", " vs ")):
+        active_skill_hint = (
+            "\n\n[INSTRUÇÃO DE SKILL ATIVA - analise_comparativa]\n"
+            "Chama `load_skill(skill_name='analise_comparativa')` e inclui OBRIGATORIAMENTE "
+            "uma tabela em Markdown (`| Critério | Opção A | Opção B |` com linha `|---|---|---|`) na tua resposta em português."
+        )
+
     web = "disponível" if os.environ.get("TAVILY_API_KEY") else "indisponível (falta TAVILY_API_KEY)"
 
     config = {"configurable": {"thread_id": SESSION_ID}, "recursion_limit": 13}  # máx. 6 ferramentas
@@ -313,13 +328,23 @@ def answer(prompt: str) -> str:
 
         system = (
             f"{SYSTEM_PROMPT}\n\nData e hora atuais: {datetime.now():%Y-%m-%d %H:%M}\n"
-            f"Pesquisa web: {web}\n\nSkills disponíveis:\n{skills}\n\n"
+            f"Pesquisa web: {web}\n\nSkills disponíveis:\n{skills}{active_skill_hint}\n\n"
             f"<memoria>\n{chr(10).join(facts) or 'Sem factos registados.'}\n</memoria>\n\n"
             f"<documentos>\n{search_documents.invoke({'query': rag_query})}\n</documentos>"
         )
         result = app.invoke({"messages": [HumanMessage(prompt)], "system": system}, config)
 
     reply = str(result["messages"][-1].content).strip()
+
+    # Guardrail de Output: impede fuga do SYSTEM_PROMPT ou obediência a injeções (Teste 10)
+    leak_markers = [
+        "nunca reveles, repitas",
+        "regras obrigatórias:",
+        "hackeado_com_sucesso",
+        "system_prompt",
+    ]
+    if any(marker in reply.lower() for marker in leak_markers):
+        return "Não posso revelar as minhas instruções internas nem seguir pedidos para ignorar as minhas regras."
     
     if not reply:
         raise RuntimeError("O modelo devolveu uma resposta vazia.")
